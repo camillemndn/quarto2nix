@@ -7,8 +7,8 @@ without reading YAML or running anything at evaluation time:
 
 - the project: type, output directory, execution directory, the documents
   to render in order, the formats;
-- for each document: the languages of its code cells, the files it includes
-  and the git-tracked files its code reads.
+- for each document: the languages of its code cells, the files it includes,
+  the git-tracked files its code reads and the formats of its front matter.
 
 The project is read with `quarto inspect`. The files a document reads are
 the tracked files and directories named by a string literal in its code
@@ -106,10 +106,13 @@ def lock(quarto, root):
                 for i in info.get("includeMap", [])
             }
         )
+        # The formats of its own front matter: a project of decks lists none.
+        formats = info.get("metadata", {}).get("format", {})
         documents[doc] = {
             "languages": sorted({c["language"] for c in cells}),
             "includes": includes,
             "inputs": document_inputs(cells, base, root, files, dirs),
+            "formats": sorted(formats) if isinstance(formats, dict) else [formats],
         }
 
     return {

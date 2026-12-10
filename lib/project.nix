@@ -5,7 +5,10 @@
 #   results and figures);
 # - render.<format>: the project rendered for one format from the frozen
 #   results of every document, with neither R nor Python: executing code
-#   fails, and so does any rewrite of a frozen result.
+#   fails, and so does any rewrite of a frozen result;
+# - render.all: every format of the project in one render;
+# - profiles.<profile>.render.<format>, profiles.<profile>.render.all: the
+#   same with a Quarto profile.
 #
 # An execute derivation sees only what execution needs: _quarto.yml, the
 # project's extensions, the document, the files it includes and the files
@@ -16,8 +19,12 @@
 
 {
   name,
+  # The root of the git repository.
   src,
-  quarto ? pkgs.quarto,
+  # The directory of the project in it, with its _quarto.yml and
+  # quarto2nix.lock.
+  root ? ".",
+  quarto ? import ./quarto.nix { inherit pkgs; } { },
   # The R and Python environments, from mkEnv: by default those of the
   # lockfiles at the root of src.
   env ? import ./env.nix { inherit pkgs; } { inherit src; },
@@ -26,19 +33,102 @@
   # Environment variables for every derivation.
   variables ? { },
   formats ? null,
+  # Quarto profiles (_quarto-<profile>.yml) rendered from the same frozen
+  # results.
+  profiles ? [ ],
+  # The PDF/A flavour of the PDF outputs ("2b", ...), or null. Their format
+  # makes them PDF/A (hyperref's pdfa option, ...); images are set not to be
+  # interpolated, and veraPDF checks every PDF output.
+  pdfa ? null,
 }:
 
 let
   inherit (pkgs) lib;
   inherit (lib) fileset;
 
-  lock = builtins.fromJSON (builtins.readFile (src + "/quarto2nix.lock"));
-  project = lock.project;
+  inProject = p: if root == "." then src + "/${p}" else src + "/${root}/${p}";
+
+  lock = builtins.fromJSON (builtins.readFile (inProject "quarto2nix.lock"));
+  inherit (lock) project;
   isBook = project.type == "book";
+
+  # The formats a document renders to: those of the project, or, in a
+  # project of documents with formats of their own (decks), its own.
+  documentFormats =
+    doc:
+    let
+      own = lock.documents.${doc}.formats or [ ];
+    in
+    if formats != null then
+      formats
+    else if project.formats != [ ] then
+      project.formats
+    else
+      own;
+
+  # A project with formats of its own renders to each of them on its own
+  # (render.<format>); every project renders all its formats at once
+  # (render.all).
   renderFormats = if formats == null then project.formats else formats;
 
+  # Where quarto writes the project: a project of type default writes next to
+  # its sources unless told otherwise.
+  outputDir =
+    if project.output-dir or null != null then
+      project.output-dir
+    else
+      {
+        book = "_book";
+        website = "_site";
+        manuscript = "_manuscript";
+      }
+      .${project.type} or "_quarto2nix-output";
+  # The formats that make a PDF: pdf, beamer and the formats of extensions
+  # built on them (kaobook-pdf, ...).
+  isPdf =
+    format:
+    lib.any (base: format == base || lib.hasSuffix "-${base}" format) [
+      "pdf"
+      "beamer"
+    ];
+
+  # The PDF outputs of a render, relative to the output directory: that of a
+  # book in its root, that of a document next to where it renders.
+  pdfOutputs =
+    formatsOf:
+    if isBook then
+      lib.optional (lib.any isPdf (formatsOf firstDocument)) "*.pdf"
+    else
+      map (doc: lib.removeSuffix ".qmd" doc + ".pdf") (
+        lib.filter (doc: lib.any isPdf (formatsOf doc)) (lib.attrNames lock.documents)
+      );
+
+  # PDF/A-2 forbids /Interpolate true on images (ISO 19005-2, 6.2.8), which
+  # cairo writes for a raster drawn smoothed. qpdf rewrites the PDF in a
+  # form where the key can be edited as text, then compresses it again.
+  pdfaFix = ''
+    for pdf in "$@"; do
+      if grep -aq '/Interpolate true' "$pdf"; then
+        qpdf --qdf --object-streams=disable "$pdf" $TMPDIR/qdf.pdf
+        LC_ALL=C sed 's|/Interpolate true|/Interpolate false|g' $TMPDIR/qdf.pdf > $TMPDIR/edited.pdf
+        fix-qdf $TMPDIR/edited.pdf > $TMPDIR/fixed.pdf
+        qpdf --deterministic-id --object-streams=generate --compress-streams=y $TMPDIR/fixed.pdf "$pdf"
+      fi
+    done
+    verapdf --flavour ${pdfa} --format text "$@" > $TMPDIR/verapdf.txt || {
+      cat $TMPDIR/verapdf.txt >&2
+      echo "quarto2nix: not PDF/A-${pdfa}:" "$@" >&2
+      exit 1
+    }
+  '';
+
+  outputArgs = lib.optionals (project.output-dir or null == null && project.type == "default") [
+    "--output-dir"
+    outputDir
+  ];
+
   tracked = fileset.gitTracked src;
-  existing = p: lib.optional (builtins.pathExists (src + "/${p}")) (src + "/${p}");
+  existing = p: lib.optional (builtins.pathExists (inProject p)) (inProject p);
 
   # A document executes code when one of its cells is not raw output
   # (=html, =latex, ...).
@@ -75,7 +165,7 @@ let
       root = src;
       fileset = fileset.intersection tracked (
         fileset.unions (
-          map (p: src + "/${p}") ([ doc ] ++ d.includes ++ d.inputs)
+          map inProject ([ doc ] ++ d.includes ++ d.inputs)
           ++ existing "_quarto.yml"
           ++ existing "_extensions"
           ++ lib.optionals isBook (existing firstDocument)
@@ -87,7 +177,14 @@ let
   # the files given on the command line: the book is cut down to its first
   # document and this one.
   restrictBook = doc: ''
-    yq -i '.book.chapters = ${builtins.toJSON (lib.unique [ firstDocument doc ])} | del(.book.appendices)' _quarto.yml
+    yq -i '.book.chapters = ${
+      builtins.toJSON (
+        lib.unique [
+          firstDocument
+          doc
+        ]
+      )
+    } | del(.book.appendices)' _quarto.yml
   '';
 
   mkExecute =
@@ -108,6 +205,7 @@ let
         buildPhase = ''
           runHook preBuild
           export HOME=$TMPDIR TEXMFVAR=$TMPDIR/texmf-var
+          cd ${root}
           ${lib.optionalString isBook (restrictBook doc)}
           # Rendering may fail after execution (a missing bibliography, ...):
           # what counts is the frozen result.
@@ -142,14 +240,20 @@ let
       }
     );
 
-  execute = lib.genAttrs executable (doc: lib.genAttrs renderFormats (mkExecute doc));
+  execute = lib.genAttrs executable (doc: lib.genAttrs (documentFormats doc) (mkExecute doc));
 
+  # The project rendered by `quarto render` with the arguments `args`, from
+  # the frozen results of each document for the formats `formatsOf` gives.
   mkRender =
-    format:
+    {
+      label,
+      formatsOf,
+      args,
+    }:
     pkgs.stdenvNoCC.mkDerivation (
       runtime
       // {
-        name = "${name}-${format}";
+        name = "${name}-${label}";
         src = fileset.toSource {
           root = src;
           fileset = tracked;
@@ -158,6 +262,10 @@ let
           quarto
           pkgs.which
         ]
+        ++ lib.optionals (pdfa != null) [
+          pkgs.qpdf
+          pkgs.verapdf
+        ]
         ++ nativeBuildInputs;
         # QUARTO_R and QUARTO_PYTHON point nowhere: executing code fails.
         QUARTO_R = "/quarto2nix/no-execution/R";
@@ -165,27 +273,71 @@ let
         buildPhase = ''
           runHook preBuild
           export HOME=$TMPDIR TEXMFVAR=$TMPDIR/texmf-var
-          ${lib.concatMapStrings (doc: ''
-            mkdir -p _freeze/${freezerPath doc}
-            cp -r --no-preserve=mode ${execute.${doc}.${format}}/. _freeze/${freezerPath doc}/
-          '') executable}
+          cd ${root}
+          # The frozen results of the formats share the freezer directory of
+          # their document: execute-results/<format>.json, figure-<format>/.
+          ${lib.concatMapStrings (
+            doc:
+            lib.concatMapStrings (format: ''
+              mkdir -p _freeze/${freezerPath doc}
+              cp -r --no-preserve=mode ${execute.${doc}.${format}}/. _freeze/${freezerPath doc}/
+            '') (formatsOf doc)
+          ) executable}
           touch $TMPDIR/frozen
-          quarto render --to ${format} -M freeze:auto
+          quarto render ${lib.escapeShellArgs (args ++ outputArgs)} -M freeze:auto
           # Executing a document rewrites its frozen results.
           executed=$(find _freeze -name '*.json' -newer $TMPDIR/frozen)
           if [ -n "$executed" ]; then
-            echo "quarto2nix: rendering ${format} executed code again:" $executed >&2
+            echo "quarto2nix: rendering ${label} executed code again:" $executed >&2
             exit 1
           fi
+          ${lib.optionalString (pdfa != null && pdfOutputs formatsOf != [ ]) ''
+            (
+              cd ${outputDir}
+              set -- ${lib.concatStringsSep " " (pdfOutputs formatsOf)}
+              ${pdfaFix}
+            )
+          ''}
           runHook postBuild
         '';
         installPhase = ''
-          cp -r ${project.output-dir or "_site"} $out
+          cp -r ${root}/${outputDir} $out
         '';
       }
     );
+  # The renders of the project with `profileArgs` (--profile <profile>, or
+  # none for the default profile).
+  mkRenders =
+    suffix: profileArgs:
+    lib.genAttrs renderFormats (
+      format:
+      mkRender {
+        label = format + suffix;
+        formatsOf = doc: lib.intersectLists [ format ] (documentFormats doc);
+        args = [
+          "--to"
+          format
+        ]
+        ++ profileArgs;
+      }
+    )
+    // {
+      # Every format of the project in one render, as `quarto render` leaves
+      # them: the sitemap of a book website lists its PDF.
+      all = mkRender {
+        label = "all" + suffix;
+        formatsOf = documentFormats;
+        args = profileArgs;
+      };
+    };
 in
 {
   inherit execute lock;
-  render = lib.genAttrs renderFormats mkRender;
+  render = mkRenders "" [ ];
+  profiles = lib.genAttrs profiles (profile: {
+    render = mkRenders "-${profile}" [
+      "--profile"
+      profile
+    ];
+  });
 }
