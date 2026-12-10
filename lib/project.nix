@@ -105,17 +105,18 @@ let
 
   # PDF/A-2 forbids /Interpolate true on images (ISO 19005-2, 6.2.8), which
   # cairo writes for a raster drawn smoothed. qpdf rewrites the PDF in a
-  # form where the key can be edited as text, then compresses it again.
+  # form where the key can be edited as text, then compresses it again, with
+  # the end of line before `endstream` that PDF/A requires.
   pdfaFix = ''
     for pdf in "$@"; do
       if grep -aq '/Interpolate true' "$pdf"; then
         qpdf --qdf --object-streams=disable "$pdf" $TMPDIR/qdf.pdf
         LC_ALL=C sed 's|/Interpolate true|/Interpolate false|g' $TMPDIR/qdf.pdf > $TMPDIR/edited.pdf
         fix-qdf $TMPDIR/edited.pdf > $TMPDIR/fixed.pdf
-        qpdf --deterministic-id --object-streams=generate --compress-streams=y $TMPDIR/fixed.pdf "$pdf"
+        qpdf --deterministic-id --object-streams=generate --compress-streams=y --newline-before-endstream $TMPDIR/fixed.pdf "$pdf"
       fi
     done
-    verapdf --flavour ${pdfa} --format text "$@" > $TMPDIR/verapdf.txt || {
+    verapdf --flavour ${pdfa} --format text --verbose "$@" > $TMPDIR/verapdf.txt || {
       cat $TMPDIR/verapdf.txt >&2
       echo "quarto2nix: not PDF/A-${pdfa}:" "$@" >&2
       exit 1
@@ -305,6 +306,20 @@ let
         '';
       }
     );
+  # Once a document is typeset, quarto removes its supporting files
+  # (<document>_files), unless keep-tex is set: rendering a PDF together with
+  # other formats then leaves their figures out of the output. A PDF thus
+  # renders with other formats only with keep-tex, which also publishes the
+  # figures of the PDF.
+  keepSupportingFiles =
+    let
+      all = lib.unique (lib.concatMap documentFormats (lib.attrNames lock.documents) ++ project.formats);
+    in
+    lib.optionals (lib.any isPdf all && lib.length all > 1) [
+      "-M"
+      "keep-tex:true"
+    ];
+
   # The renders of the project with `profileArgs` (--profile <profile>, or
   # none for the default profile).
   mkRenders =
@@ -327,7 +342,7 @@ let
       all = mkRender {
         label = "all" + suffix;
         formatsOf = documentFormats;
-        args = profileArgs;
+        args = profileArgs ++ keepSupportingFiles;
       };
     };
 in
