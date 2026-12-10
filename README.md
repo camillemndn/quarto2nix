@@ -16,46 +16,86 @@ Build Quarto projects with Nix, one derivation per executed document.
 
 ## Quick start
 
-A project pins nixpkgs and quarto2nix (with lon, npins, flakes, ...), then
-writes its `default.nix`:
-
-```nix
-let
-  inputs = import ./nix/lon.nix;
-  pkgs = import inputs.nixpkgs { };
-  quarto2nix = import inputs.quarto2nix { inherit pkgs; };
-
-  env = quarto2nix.mkEnv { src = ./.; };
-  hooks = quarto2nix.mkHooks {
-    inherit (inputs) git-hooks;
-    src = ./.;
-  };
-  project = quarto2nix.mkProject {
-    name = "my-report";
-    src = ./.;
-    inherit env;
-    nativeBuildInputs = [ pkgs.texliveFull ];
-  };
-in
-{
-  devShells.default = quarto2nix.mkShell {
-    inherit env hooks;
-  };
-  packages.website = project.render.all;
-}
-```
-
-and writes its lockfile, from the root of the project:
+From the directory of a Quarto project (its `_quarto.yml`), in a git
+repository:
 
 ```sh
-quarto2nix-lock --quarto "$(command -v quarto)"
+nix-shell -p '(import (fetchTarball "https://github.com/camillemndn/quarto2nix/archive/main.tar.gz") { }).init' \
+  --run quarto2nix-init
 ```
 
-`quarto2nix-lock` is `bin/quarto2nix-lock` in this repository. It runs with
-`nix-shell`, and needs only Python, git and the project's Quarto. The
-`quarto2nix-lock` hook of `mkHooks` fails a commit that leaves
-`quarto2nix.lock` out of date.
+`quarto2nix-init` writes, at the root of the repository:
 
+- **`nix/lon.nix` and `nix/lon.lock`**, pinning nixpkgs, git-hooks.nix and
+  quarto2nix with lon. An existing `lon.lock` is only added the sources it
+  lacks.
+- **`quarto2nix.lock`**, in the project directory.
+- **`renv.lock`**, when the project has R code: the packages its code loads,
+  knitr and rmarkdown, as the pinned nixpkgs has them, with their recursive
+  dependencies. The packages are found with `renv::dependencies()`, which
+  reads the code without running it: it finds `library(pkg)`,
+  `require(pkg)`, `pkg::f` and the like, not a package whose name is
+  computed, as in `lapply(pkgs, require, character.only = TRUE)`. Those are
+  named with `--r-packages pkg1,pkg2`. A package nixpkgs lacks is reported
+  and left out.
+- **`default.nix`, `shell.nix` and `.envrc`.** `default.nix` holds the
+  environment, the hooks, the project and the development shell; LaTeX when
+  a format is a PDF, the profiles of the `_quarto-<profile>.yml` files, and
+  `root` when the project is in a subdirectory:
+
+  ```nix
+  let
+    inputs = import ./nix/lon.nix;
+    system = builtins.currentSystem;
+    pkgs = import inputs.nixpkgs { inherit system; };
+    quarto2nix = import inputs.quarto2nix { inherit pkgs; };
+
+    # The R and Python environments, from renv.lock and uv.lock.
+    env = quarto2nix.mkEnv { src = ./.; };
+
+    pre-commit-hook = quarto2nix.mkHooks {
+      inherit (inputs) git-hooks;
+      src = ./.;
+    };
+
+    project = quarto2nix.mkProject {
+      name = "my-report";
+      src = ./.;
+      inherit env;
+      nativeBuildInputs = [ pkgs.texliveFull ];
+    };
+  in
+
+  rec {
+    devShells.default = quarto2nix.mkShell {
+      inherit env;
+      hooks = pre-commit-hook;
+      packages = [ pkgs.texliveFull ];
+    };
+
+    packages.${system}.default = project.render.all;
+
+    checks = packages.${system};
+  }
+  ```
+- **the entries of `.gitignore`** for `result`, `.direnv`, the generated
+  `.pre-commit-config.yaml`, `.quarto` and the output directory.
+
+A file that exists is kept, unless `--force` is given. Nothing is committed.
+
+**Python** packages are listed, not locked: the name of a PyPI package can
+differ from the name of its module (`sklearn` is `scikit-learn`).
+`pyproject.toml` and `uv.lock` go at the root of the repository, written with
+`uv init --bare`, `uv add` and `uv lock`.
+
+**`execute: cache: true`** gets a warning: each build starts without knitr's
+cache, and mkProject keeps execution results as frozen results instead.
+
+`quarto2nix-lock` writes the lockfile again after a change; the
+`quarto2nix-lock` hook of `mkHooks` fails a commit that leaves
+`quarto2nix.lock` out of date. Both scripts are in `bin/`, and run with
+`nix-shell`; the `init` package of this repository has both, with the Quarto
+of quarto2nix.
 
 ## quarto2nix.lock
 
@@ -237,6 +277,13 @@ R = env.R.override (old: {
   packages = old.packages ++ [ pkgs.rPackages.languageserver ];
 });
 ```
+
+### `init`
+
+`quarto2nix-init` and `quarto2nix-lock`, with the Quarto of quarto2nix and
+with git and lon. `quarto2nix-init` runs `nix-shell` and `nix-instantiate`
+from the `PATH`, with the nixpkgs the project pins, to find and lock its R
+packages.
 
 ## Planned
 

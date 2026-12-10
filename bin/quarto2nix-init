@@ -1,0 +1,401 @@
+#!/usr/bin/env nix-shell
+#!nix-shell -i python3 -p python3 git lon quarto
+"""Set up quarto2nix in the Quarto project of the current directory.
+
+Run from the directory of the project (its _quarto.yml), inside a git
+repository whose tracked files include the project's sources. Writes, at the
+root of the repository unless said otherwise:
+
+- nix/lon.nix and nix/lon.lock, pinning nixpkgs, git-hooks.nix and
+  quarto2nix (only the sources missing from an existing lon.lock are added);
+- quarto2nix.lock, in the project directory;
+- renv.lock, when the project has R code: the packages its code loads, found
+  with renv::dependencies(), knitr, rmarkdown and those of --r-packages, taken
+  from the pinned nixpkgs, and their recursive dependencies.
+  renv::dependencies() reads the code without running it: it finds
+  library(pkg), require(pkg), pkg::f and the like, not a package whose name
+  is computed, as in lapply(pkgs, require, character.only = TRUE);
+- default.nix, shell.nix and .envrc;
+- the entries of .gitignore for Nix and Quarto outputs.
+
+An existing file is kept, unless --force is given; lon.lock and .gitignore are
+only added to. Nothing is committed. Python packages are listed, not locked:
+their PyPI names cannot be read from the import names.
+
+Usage: quarto2nix-init [--quarto QUARTO] [--name NAME] [--r-packages PKG,...] [--force]
+"""
+
+import argparse
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+LOCK_SCRIPT = HERE / "quarto2nix-lock"
+
+SOURCES = {
+    "nixpkgs": ["NixOS/nixpkgs", "nixos-unstable"],
+    "git-hooks": ["cachix/git-hooks.nix", "master"],
+    "quarto2nix": ["camillemndn/quarto2nix", "main"],
+}
+IMPORT = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", re.MULTILINE)
+PYTHON_CELL = re.compile(
+    r"^```+\s*\{python[^}]*\}\s*$(.*?)^```+\s*$", re.MULTILINE | re.DOTALL
+)
+
+
+def say(message):
+    print(f"quarto2nix-init: {message}", file=sys.stderr)
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def is_pdf(fmt):
+    return fmt in ("pdf", "beamer") or fmt.endswith(("-pdf", "-beamer"))
+
+
+def write(path, content, force):
+    if path.exists() and not force:
+        say(f"{path.name} exists, kept")
+        return
+    path.write_text(content)
+    say(f"wrote {path}")
+
+
+def pin(top):
+    """Pin the sources with lon, in nix/ unless lon is already at the root."""
+    directory = top if (top / "lon.lock").exists() else top / "nix"
+    lockfile = directory / "lon.lock"
+    if not lockfile.exists():
+        directory.mkdir(exist_ok=True)
+        run(["lon", "--directory", str(directory), "init"])
+    present = json.loads(lockfile.read_text())["sources"]
+    for name, (repo, branch) in SOURCES.items():
+        if name not in present:
+            run(
+                [
+                    "lon",
+                    "--directory",
+                    str(directory),
+                    "add",
+                    "github",
+                    "--name",
+                    name,
+                    repo,
+                    branch,
+                ]
+            )
+    return directory.relative_to(top)
+
+
+def tracked(top, suffixes):
+    out = run(["git", "ls-files", "-z"], cwd=top, capture_output=True).stdout
+    return [f for f in out.split("\0") if f and f.endswith(suffixes)]
+
+
+def nix_shell(top, lon_dir, r_packages, script):
+    """Run an R script with the R of the pinned nixpkgs and r_packages."""
+    attrs = " ".join(json.dumps(p) for p in r_packages)
+    expression = f"""
+      let
+        pkgs = import (import ./{lon_dir}/lon.nix).nixpkgs {{ }};
+        attr = builtins.replaceStrings [ "." ] [ "_" ];
+      in
+      pkgs.mkShell {{
+        packages = [
+          (pkgs.rWrapper.override {{
+            packages = map (p: pkgs.rPackages.${{attr p}}) [ {attrs} ];
+          }})
+        ];
+      }}
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".R") as f:
+        f.write(script)
+        f.flush()
+        return run(
+            ["nix-shell", "-E", expression, "--run", f"Rscript --vanilla {f.name}"],
+            cwd=top,
+            capture_output=True,
+        ).stdout
+
+
+def missing_r_packages(top, lon_dir, packages):
+    expression = f"""
+      let
+        pkgs = import (import ./{lon_dir}/lon.nix).nixpkgs {{ }};
+        attr = builtins.replaceStrings [ "." ] [ "_" ];
+      in
+      builtins.filter (p: !(pkgs.rPackages ? ${{attr p}})) (builtins.fromJSON ''{json.dumps(packages)}'')
+    """
+    out = run(
+        ["nix-instantiate", "--eval", "--json", "--strict", "-E", expression],
+        cwd=top,
+        capture_output=True,
+    ).stdout
+    return json.loads(out)
+
+
+def lock_r(top, lon_dir, files, extra, force):
+    lockfile = top / "renv.lock"
+    if lockfile.exists() and not force:
+        say("renv.lock exists, kept")
+        return
+    say("finding the R packages of the project with renv::dependencies()")
+    found = nix_shell(
+        top,
+        lon_dir,
+        ["renv", "rmarkdown"],
+        f"""
+        files <- c({", ".join(json.dumps(f) for f in files)})
+        deps <- do.call(rbind, lapply(files, function(f)
+          renv::dependencies(f, root = getwd(), quiet = TRUE, dev = FALSE)))
+        base <- rownames(installed.packages(priority = "base"))
+        cat(setdiff(unique(deps$Package), c(base, "renv")), sep = "\\n")
+        """,
+    ).split()
+    say("found " + (", ".join(sorted(set(found))) or "none"))
+    packages = sorted(set(found) | {"knitr", "rmarkdown"} | set(extra))
+    missing = missing_r_packages(top, lon_dir, packages)
+    if missing:
+        say(
+            "not in nixpkgs' rPackages, left out of renv.lock: "
+            + ", ".join(missing)
+            + " (a GitHub package is added with renv::install() and renv::snapshot())"
+        )
+    packages = [p for p in packages if p not in missing]
+    say("locking " + ", ".join(packages))
+    nix_shell(
+        top,
+        lon_dir,
+        ["renv"] + packages,
+        f"""
+        renv::snapshot(
+          project = getwd(),
+          lockfile = "renv.lock",
+          packages = c({", ".join(json.dumps(p) for p in packages)}),
+          prompt = FALSE
+        )
+        """,
+    )
+    say("wrote renv.lock")
+
+
+def python_imports(top, files):
+    """Top-level modules imported by the Python code, local ones aside."""
+    names = set()
+    for f in files:
+        text = (top / f).read_text(errors="replace")
+        code = text if f.endswith(".py") else "\n".join(PYTHON_CELL.findall(text))
+        names |= set(IMPORT.findall(code))
+    local = {
+        pathlib.PurePosixPath(f).parts[0].removesuffix(".py")
+        for f in tracked(top, ("",))
+    }
+    local |= {pathlib.Path(f).stem for f in files if f.endswith(".py")}
+    return sorted(names - set(sys.stdlib_module_names) - local - {"__future__"})
+
+
+def default_nix(name, root, lon_dir, pdf, profiles, has_lockfile):
+    project_args = [
+        f'name = "{name}";',
+        "src = ./.;",
+    ]
+    if root != ".":
+        project_args.append(f'root = "{root}";')
+    project_args.append("inherit env;")
+    if pdf:
+        project_args.append("nativeBuildInputs = [ pkgs.texliveFull ];")
+    if profiles:
+        project_args.append(
+            "profiles = [ " + " ".join(json.dumps(p) for p in profiles) + " ];"
+        )
+    hooks_args = ["inherit (inputs) git-hooks;", "src = ./.;"]
+    if root != ".":
+        hooks_args.append(f'projects = [ "{root}" ];')
+    shell_args = ["inherit env;", "hooks = pre-commit-hook;"]
+    if pdf:
+        shell_args.append("packages = [ pkgs.texliveFull ];")
+
+    def attr(p):
+        return p if re.fullmatch(r"[A-Za-z_][\w'-]*", p) else json.dumps(p)
+
+    profile_outputs = "".join(
+        f"\n  packages.${{system}}.{attr(p)} = project.profiles.{attr(p)}.render.all;"
+        for p in profiles
+    )
+    env_comment = (
+        "  # The R and Python environments, from renv.lock and uv.lock.\n"
+        if has_lockfile
+        else "  # The R and Python environments, from renv.lock and uv.lock, once they\n"
+        "  # exist.\n"
+    )
+
+    def block(args, indent):
+        return "\n".join(" " * indent + a for a in args)
+
+    return f"""let
+  inputs = import ./{lon_dir}/lon.nix;
+  system = builtins.currentSystem;
+  pkgs = import inputs.nixpkgs {{ inherit system; }};
+  quarto2nix = import inputs.quarto2nix {{ inherit pkgs; }};
+
+{env_comment}  env = quarto2nix.mkEnv {{ src = ./.; }};
+
+  pre-commit-hook = quarto2nix.mkHooks {{
+{block(hooks_args, 4)}
+  }};
+
+  project = quarto2nix.mkProject {{
+{block(project_args, 4)}
+  }};
+in
+
+rec {{
+  devShells.default = quarto2nix.mkShell {{
+{block(shell_args, 4)}
+  }};
+
+  packages.${{system}}.default = project.render.all;{profile_outputs}
+
+  checks = packages.${{system}};
+}}
+"""
+
+
+def update_gitignore(top, entries):
+    path = top / ".gitignore"
+    lines = path.read_text().splitlines() if path.exists() else []
+    new = [e for e in entries if e not in lines]
+    if not new:
+        return
+    text = path.read_text() if path.exists() else ""
+    if text and not text.endswith("\n"):
+        text += "\n"
+    if text:
+        text += "\n"
+    path.write_text(text + "\n".join(new) + "\n")
+    say(".gitignore: added " + ", ".join(new))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--quarto", default="quarto")
+    parser.add_argument(
+        "--name", help="the name of the rendered project (default: the directory's)"
+    )
+    parser.add_argument(
+        "--r-packages",
+        default="",
+        help="R packages to lock on top of those found, comma-separated",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="overwrite the files written before"
+    )
+    args = parser.parse_args()
+
+    project_dir = pathlib.Path.cwd()
+    if not any((project_dir / f).exists() for f in ("_quarto.yml", "_quarto.yaml")):
+        sys.exit(
+            "quarto2nix-init: no _quarto.yml here; run it from the directory of the project"
+        )
+    try:
+        top = pathlib.Path(
+            run(
+                ["git", "rev-parse", "--show-toplevel"], capture_output=True
+            ).stdout.strip()
+        )
+    except subprocess.CalledProcessError:
+        sys.exit(
+            "quarto2nix-init: not in a git repository; quarto2nix reads the files git tracks"
+        )
+    root = project_dir.relative_to(top).as_posix()
+    name = args.name or project_dir.name
+
+    lon_dir = pin(top)
+
+    lockfile = project_dir / "quarto2nix.lock"
+    if lockfile.exists() and not args.force:
+        say("quarto2nix.lock exists, kept")
+    else:
+        run([sys.executable, str(LOCK_SCRIPT), "--quarto", args.quarto])
+        say(f"wrote {lockfile}")
+    lock = json.loads(lockfile.read_text())
+    project = lock["project"]
+    documents = lock["documents"]
+
+    languages = {lang for d in documents.values() for lang in d["languages"]}
+    formats = set(project["formats"]) | {
+        f for d in documents.values() for f in d["formats"]
+    }
+    pdf = any(is_pdf(f) for f in formats)
+    profiles = sorted(
+        p.name[len("_quarto-") : -len(p.suffix)]
+        for p in project_dir.glob("_quarto-*.y*ml")
+    )
+
+    prefix = "" if root == "." else root + "/"
+    sources = [
+        f
+        for f in tracked(top, (".qmd", ".Rmd", ".R", ".ipynb", ".py"))
+        if f.startswith(prefix)
+    ]
+
+    if "r" in languages:
+        extra = [p for p in args.r_packages.split(",") if p]
+        lock_r(
+            top,
+            lon_dir,
+            [f for f in sources if not f.endswith(".py")],
+            extra,
+            args.force,
+        )
+    if "python" in languages and not (top / "uv.lock").exists():
+        imports = python_imports(
+            top, [f for f in sources if f.endswith((".qmd", ".py"))]
+        )
+        say(
+            "the Python environment comes from pyproject.toml and uv.lock at the root "
+            "of the repository; there, with uv:\n"
+            "  uv init --bare && uv add <packages> && uv lock\n"
+            "  modules imported: " + (", ".join(imports) or "none") + "\n"
+            "  (a PyPI name may differ from its module's: sklearn is scikit-learn)"
+        )
+
+    has_lockfile = (top / "renv.lock").exists() or (top / "uv.lock").exists()
+    write(
+        top / "default.nix",
+        default_nix(name, root, lon_dir, pdf, profiles, has_lockfile),
+        args.force,
+    )
+    write(top / "shell.nix", "(import ./.).devShells.default\n", args.force)
+    write(top / ".envrc", "use nix\n", args.force)
+
+    output_dir = project.get("output-dir") or {
+        "book": "_book",
+        "website": "_site",
+        "manuscript": "_manuscript",
+    }.get(project["type"])
+    entries = ["result*", ".direnv/", ".pre-commit-config.yaml", f"/{prefix}.quarto/"]
+    if output_dir:
+        entries.append(f"/{prefix}{output_dir}/")
+    update_gitignore(top, entries)
+
+    config = json.loads(run([args.quarto, "inspect"], capture_output=True).stdout).get(
+        "config", {}
+    )
+    if config.get("cache") or (config.get("execute") or {}).get("cache"):
+        say(
+            "warning: execute: cache: true in _quarto.yml: each Nix build starts "
+            "without knitr's cache; mkProject keeps execution results as frozen results"
+        )
+
+    say("done; git add the new files, then nix-build -A packages.$system.default")
+
+
+if __name__ == "__main__":
+    main()

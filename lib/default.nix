@@ -21,4 +21,7 @@
 
   # The development shell of a project.
   mkShell = import ./shell.nix { inherit pkgs; };
+
+  # quarto2nix-init and quarto2nix-lock, with the Quarto above.
+  init = import ./init.nix { inherit pkgs; };
 }
