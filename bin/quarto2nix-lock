@@ -1,0 +1,146 @@
+#!/usr/bin/env nix-shell
+#!nix-shell -i python3 -p python3 git
+"""Write quarto2nix.lock for the Quarto project in the current directory.
+
+The lockfile holds what Nix needs to split the project into derivations,
+without reading YAML or running anything at evaluation time:
+
+- the project: type, output directory, execution directory, the documents
+  to render in order, the formats;
+- for each document: the languages of its code cells, the files it includes
+  and the git-tracked files its code reads.
+
+The project is read with `quarto inspect`. The files a document reads are
+the tracked files and directories named by a string literal in its code
+cells, the local Python modules it imports, and, recursively, the files
+named in the R and Python files found this way.
+
+Usage: quarto2nix-lock [--quarto QUARTO] [--check]
+  --check  exit with status 1 if quarto2nix.lock is not up to date
+"""
+
+import argparse
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+LOCKFILE = "quarto2nix.lock"
+STRING = re.compile(r"\"([^\"\n]+)\"|'([^'\n]+)'")
+IMPORT = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", re.MULTILINE)
+
+
+def tracked_files(root):
+    out = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True
+    ).stdout
+    return {f for f in out.decode().split("\0") if f}
+
+
+def tracked_dirs(files):
+    dirs = set()
+    for f in files:
+        parent = pathlib.PurePosixPath(f).parent
+        while str(parent) != ".":
+            dirs.add(str(parent))
+            parent = parent.parent
+    return dirs
+
+
+def relative(root, path):
+    try:
+        return pathlib.Path(path).resolve().relative_to(root).as_posix()
+    except ValueError:
+        return None
+
+
+def read_by(code, base, root, files, dirs):
+    """Tracked files and directories named in `code`, relative to root."""
+    found = set()
+    for m in STRING.finditer(code):
+        candidate = relative(root, base / (m.group(1) or m.group(2)))
+        if candidate in files or candidate in dirs:
+            found.add(candidate)
+    for m in IMPORT.finditer(code):
+        name = m.group(1)
+        for candidate in (relative(root, base / name), relative(root, base / f"{name}.py")):
+            if candidate in dirs or candidate in files:
+                found.add(candidate)
+    return found
+
+
+def document_inputs(cells, base, root, files, dirs):
+    found = set()
+    for cell in cells:
+        found |= read_by(cell["source"], base, root, files, dirs)
+    # Follow the R and Python files read, which may read others.
+    queue = [f for f in found if f.endswith((".R", ".r", ".py"))]
+    while queue:
+        f = queue.pop()
+        more = read_by((root / f).read_text(), base, root, files, dirs) - found
+        found |= more
+        queue += [g for g in more if g.endswith((".R", ".r", ".py"))]
+    return sorted(found)
+
+
+def lock(quarto, root):
+    inspect = json.loads(
+        subprocess.run(
+            [quarto, "inspect"], cwd=root, check=True, capture_output=True
+        ).stdout
+    )
+    config = inspect["config"]
+    project = config.get("project", {})
+    execute_dir = project.get("execute-dir", "file")
+    files = tracked_files(root)
+    dirs = tracked_dirs(files)
+
+    documents = {}
+    for doc, info in sorted(inspect["fileInformation"].items()):
+        cells = info.get("codeCells", [])
+        base = root if execute_dir == "project" else (root / doc).parent
+        includes = sorted(
+            {
+                relative(root, pathlib.Path(i["source"]).parent / i["target"])
+                for i in info.get("includeMap", [])
+            }
+        )
+        documents[doc] = {
+            "languages": sorted({c["language"] for c in cells}),
+            "includes": includes,
+            "inputs": document_inputs(cells, base, root, files, dirs),
+        }
+
+    return {
+        "version": 1,
+        "project": {
+            "type": project.get("type", "default"),
+            "output-dir": project.get("output-dir"),
+            "execute-dir": execute_dir,
+            "render": project.get("render", sorted(documents)),
+            "formats": sorted(config.get("format", {})),
+        },
+        "documents": documents,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--quarto", default="quarto")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+
+    root = pathlib.Path.cwd().resolve()
+    text = json.dumps(lock(args.quarto, root), indent=2, sort_keys=True) + "\n"
+    path = root / LOCKFILE
+    if args.check:
+        if not path.exists() or path.read_text() != text:
+            print(f"{LOCKFILE} is not up to date: run quarto2nix-lock", file=sys.stderr)
+            sys.exit(1)
+    else:
+        path.write_text(text)
+
+
+if __name__ == "__main__":
+    main()
