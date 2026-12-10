@@ -1,0 +1,255 @@
+# quarto2nix
+
+Build Quarto projects with Nix, one derivation per executed document.
+
+- **R and Python come from the project's lockfiles**: `renv.lock` for R,
+  `pyproject.toml` and `uv.lock` for Python.
+- **Each document executes in a derivation of its own, for each format.**
+  Its output is the document's frozen results (`_freeze`). Of the project's
+  files, only the document itself, the files it includes, the files its code
+  reads, `_quarto.yml` and the project's extensions make it execute again.
+- **Rendering executes nothing.** The project renders from the frozen results,
+  with R and Python pointing nowhere; a render that executes code, or rewrites
+  a frozen result, fails.
+- **No import from derivation.** What Nix needs to know about the project is
+  read beforehand into `quarto2nix.lock`, which is committed with it.
+
+## Quick start
+
+A project pins nixpkgs and quarto2nix (with lon, npins, flakes, ...), then
+writes its `default.nix`:
+
+```nix
+let
+  inputs = import ./nix/lon.nix;
+  pkgs = import inputs.nixpkgs { };
+  quarto2nix = import inputs.quarto2nix { inherit pkgs; };
+
+  env = quarto2nix.mkEnv { src = ./.; };
+  hooks = quarto2nix.mkHooks {
+    inherit (inputs) git-hooks;
+    src = ./.;
+  };
+  project = quarto2nix.mkProject {
+    name = "my-report";
+    src = ./.;
+    inherit env;
+    nativeBuildInputs = [ pkgs.texliveFull ];
+  };
+in
+{
+  devShells.default = quarto2nix.mkShell {
+    inherit env hooks;
+  };
+  packages.website = project.render.all;
+}
+```
+
+and writes its lockfile, from the root of the project:
+
+```sh
+quarto2nix-lock --quarto "$(command -v quarto)"
+```
+
+`quarto2nix-lock` is `bin/quarto2nix-lock` in this repository. It runs with
+`nix-shell`, and needs only Python, git and the project's Quarto. The
+`quarto2nix-lock` hook of `mkHooks` fails a commit that leaves
+`quarto2nix.lock` out of date.
+
+
+## quarto2nix.lock
+
+`quarto2nix-lock` reads the project with `quarto inspect` and the files git
+tracks, and writes:
+
+- **the project**: its type, output directory, execution directory, the
+  documents to render in order, and its formats;
+- **each document**: the languages of its code cells, the files it includes,
+  the tracked files its code reads, and the formats of its own front matter.
+
+**The files a document reads** are found statically:
+- the tracked files and directories named by a string literal in its code
+  cells, relative to where the code executes;
+- the local Python modules it imports;
+- recursively, the files named in the R and Python files found this way.
+
+So `source("../functions.R")` brings in `functions.R`, and `data_dir <-
+"../data/"` in `functions.R` brings in `data/`. A path built at run time from
+pieces that are not themselves tracked paths is not found: the document's
+execution then fails in its sandbox, and naming the file or its directory in
+a literal fixes it.
+
+`quarto2nix-lock --check` exits with status 1 when the lockfile is not up to
+date.
+
+## Library
+
+`import quarto2nix { inherit pkgs; }` gives the functions below.
+
+### `quarto`, `mkQuarto { patches ? [ ] }`
+
+Quarto 1.10.18 with pandoc 3.10, whatever version nixpkgs provides.
+`mkQuarto` gives the same with patches applied to Quarto's own files. The
+other functions take a `quarto` argument, which defaults to `quarto`.
+
+### `mkEnv { src, python ? pkgs.python3, rOverrides ? { }, pythonOverrides ? (_: _: { }) }`
+
+The R and Python environments of the lockfiles at the root of `src`.
+
+- **R** (`renv.lock`): a package from a repository comes from `rPackages`,
+  and evaluation warns when its version differs from the lockfile's. A
+  package from GitHub is built from the recorded commit, with the
+  dependencies and system requirements its `DESCRIPTION` names;
+  `rOverrides.<name>` adds to its derivation what cannot be read there.
+- **Python** (`pyproject.toml` and `uv.lock`): a virtual environment built
+  with uv2nix, wheels preferred. `pythonOverrides` is a pyproject.nix overlay
+  for the project's own packages.
+
+Returns `{ R, python, variables }`. `R` and `python` are `null` when the
+lockfile is missing. `variables` sets `QUARTO_R`, `QUARTO_PYTHON` and
+`RETICULATE_PYTHON`.
+
+### `mkProject { ... }`
+
+| Argument | Default | |
+|---|---|---|
+| `name` | | Prefix of the derivation names. |
+| `src` | | The root of the git repository. Only tracked files are used. |
+| `root` | `"."` | The directory of the project in `src`, with its `_quarto.yml` and `quarto2nix.lock`. |
+| `quarto` | `quarto` | |
+| `env` | `mkEnv { inherit src; }` | |
+| `nativeBuildInputs` | `[ ]` | Tools Quarto calls (LaTeX, mermaid-cli, ...). |
+| `variables` | `{ }` | Environment variables of every derivation. |
+| `formats` | the project's | The formats to execute and render. |
+| `profiles` | `[ ]` | Quarto profiles (`_quarto-<profile>.yml`) to render. |
+| `pdfa` | `null` | The PDF/A flavour of the PDF outputs, such as `"2b"`. |
+
+It returns:
+
+| Attribute | |
+|---|---|
+| `execute.<document>.<format>` | The frozen results of one document for one format. |
+| `render.<format>` | The project rendered for one format. |
+| `render.all` | Every format of the project in one render. The output is what `quarto render` leaves: a book website links to its PDF, and its sitemap lists it. |
+| `profiles.<profile>.render.<format>`, `profiles.<profile>.render.all` | The same, rendered with `--profile <profile>` from the same frozen results. |
+| `lock` | The parsed `quarto2nix.lock`. |
+
+Notes:
+- **A document executes** when one of its cells is not raw output (`=html`,
+  `=latex`, ...).
+- **A book's single-file formats (PDF, ...) render every chapter**, so a
+  chapter executes in a copy of the book cut down to the first chapter and
+  itself.
+- **A project of documents with formats of their own**, such as a directory
+  of slide decks with a `_quarto.yml` that names no format, executes and
+  renders each document in the formats of its front matter. A project of type
+  `default` without an output directory renders into one of its own; the
+  output keeps the layout of the sources.
+- **Several formats in one render.** Once Quarto 1.10.18 has typeset a
+  document, it removes the document's supporting files (`<document>_files`)
+  unless `keep-tex` is set; rendering a PDF together with HTML or EPUB then
+  leaves the figures of the others out of the output, or the PDF without its
+  own. `render.all` therefore passes `-M keep-tex:true` when a PDF format
+  renders with other formats, and the figures of the PDF (`figure-pdf/`) are
+  published next to those of the HTML. Rendering the formats one after the
+  other instead does not work for a book: each render empties the output
+  directory.
+- **With `pdfa`**, every PDF output is checked by veraPDF after rendering, and
+  the build fails, with the failed rules in its log, when one does not
+  conform. Before the check, images marked `/Interpolate true` (which cairo
+  writes for smoothed rasters, such as ggplot's colour bars) are set to
+  `false`, since PDF/A-2 forbids them. The format itself makes the PDF a PDF/A
+  (`hyperrefoptions: [pdfa]`, ...).
+- **knitr dependencies.** A book in one file can leave knitr dependencies
+  (`knit_meta`) in its frozen results, which Quarto would turn into LaTeX
+  with R at render time. Empty ones are dropped; a document with non-empty
+  ones fails to execute.
+
+### `panache`, `mkPanache { panache ? { }, air ? { }, ruff ? { } }`
+
+[panache] with air for R cells and ruff for Python cells, and their
+configuration. The settings of a project are merged into the defaults below,
+table by table; a list replaces the list it meets.
+
+```toml
+[format]
+wrap = "sentence"
+math = "single-line"
+math-delimiter-style = "dollars"
+table-indent = 0
+tab-stops = "normalize"
+tab-width = 2
+
+[formatters]
+r = "air"
+python = "ruff"
+
+[linters]
+r = "arity"
+python = "ruff"
+
+[lint]
+ignore = ["undefined-references", "citation-keys", "missing-chunk-labels", "heading-hierarchy"]
+```
+
+air runs with its defaults, and ruff ignores `B018` and `I001`: a chunk
+reaches ruff alone, where a terminal expression is how Quarto displays a
+value, and imports spread over chunks cannot be sorted.
+
+The configuration reaches panache through `PANACHE_CONFIG`, which panache
+reads only when it finds no `panache.toml`, `.panache.toml` or
+`.config/panache.toml` in the project.
+A project configures panache through these arguments, not through a file of
+its own.
+
+[panache]: https://panache.bz
+
+### `mkHooks { git-hooks, src, quarto ? quarto, formatting ? { }, projects ? [ "." ], hooks ? { } }`
+
+The pre-commit hooks of a project, from the source of [git-hooks.nix]:
+
+- statix, deadnix and nixfmt on Nix files, with lon's generated `lon.nix`
+  (at the root or under `nix/`) left out;
+- commitizen on commit messages;
+- `panache-format` and `panache-lint` on `.qmd` and `.Rmd` files, configured
+  by `formatting = { panache = ...; air = ...; ruff = ...; }` as for
+  `mkPanache`;
+- `quarto2nix-lock`: `quarto2nix-lock --check` in each directory of
+  `projects`.
+
+`hooks` adds hooks, or replaces those of the same name.
+
+[git-hooks.nix]: https://github.com/cachix/git-hooks.nix
+
+### `mkShell { env, quarto ? quarto, R ? env.R, hooks ? null, formatting ? { }, packages ? [ ], variables ? { } }`
+
+The development shell of a project:
+- Quarto, the R and Python of `env`, panache with air and ruff, and lon;
+- `env.variables` and `variables`;
+- `PANACHE_BIN`, for editors;
+- the shell hook of `hooks`, which installs the pre-commit hooks.
+
+`R` replaces the R of the render, for instance with editor packages on top of
+it:
+
+```nix
+R = env.R.override (old: {
+  packages = old.packages ++ [ pkgs.rPackages.languageserver ];
+});
+```
+
+## Planned
+
+- **Files outside the project.** A project in a directory of the repository
+  (`root`) often reads shared files of the repository through a tracked
+  symbolic link, such as `slides/deck/data -> ../../data`. `quarto2nix-lock`
+  records paths relative to the project, and leaves out those that resolve
+  outside it, so the document's execution does not see them. The lockfile
+  will record them relative to the repository, so that a directory of slide
+  decks builds with `root` like any other project.
+- **One execution per frozen result.** Frozen results are named after the
+  output a format makes, not after the format: `kaobook-pdf` and every other
+  PDF format write `execute-results/tex.json` and `figure-pdf/`. Today a
+  document executes once per format. It will execute once per kind of output,
+  so that a project with several PDF formats executes its code once for all
+  of them.
