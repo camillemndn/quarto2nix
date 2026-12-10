@@ -147,6 +147,9 @@ in
 rec {
   inherit parseQmd;
 
+  # The R and Python environments of a project, from renv.lock and uv.lock.
+  mkEnv = import ./env.nix { inherit pkgs; };
+
   # Build a Quarto project for one format, with each cached R chunk of the
   # listed documents evaluated in its own derivation (a cell).
   #
