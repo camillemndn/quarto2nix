@@ -286,8 +286,12 @@ let
           ) executable}
           touch $TMPDIR/frozen
           quarto render ${lib.escapeShellArgs (args ++ outputArgs)} -M freeze:auto
-          # Executing a document rewrites its frozen results.
-          executed=$(find _freeze -name '*.json' -newer $TMPDIR/frozen)
+          # Executing a document rewrites its frozen results. A project
+          # without code has no _freeze.
+          executed=
+          if [ -d _freeze ]; then
+            executed=$(find _freeze -name '*.json' -newer $TMPDIR/frozen)
+          fi
           if [ -n "$executed" ]; then
             echo "quarto2nix: rendering ${label} executed code again:" $executed >&2
             exit 1
