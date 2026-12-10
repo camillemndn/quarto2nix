@@ -208,9 +208,10 @@ let
           export HOME=$TMPDIR TEXMFVAR=$TMPDIR/texmf-var
           cd ${root}
           ${lib.optionalString isBook (restrictBook doc)}
-          # Rendering may fail after execution (a missing bibliography, ...):
-          # what counts is the frozen result.
-          quarto render ${lib.escapeShellArg doc} --to ${format} || true
+          # The bibliography is not here: citeproc is off. Rendering may still
+          # fail after execution (a template partial, ...): what counts is the
+          # frozen result.
+          quarto render ${lib.escapeShellArg doc} --to ${format} -M citeproc:false || true
           results=.quarto/_freeze/${freezerPath doc}
           if ! ls $results/execute-results/*.json > /dev/null 2>&1; then
             echo "quarto2nix: executing ${doc} for ${format} left no frozen result" >&2
