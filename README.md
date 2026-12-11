@@ -79,7 +79,9 @@ nix-shell -p '(import (fetchTarball "https://github.com/camillemndn/quarto2nix/a
   }
   ```
 - **the entries of `.gitignore`** for `result`, `.direnv`, the generated
-  `.pre-commit-config.yaml`, `.quarto` and the output directory.
+  `.pre-commit-config.yaml`, `.quarto`, `_freeze` (written by
+  `quarto2nix-preview`) and the output directory. A `_freeze` that git
+  already tracks is left as it is, with a warning.
 
 A file that exists is kept, unless `--force` is given. Nothing is committed.
 

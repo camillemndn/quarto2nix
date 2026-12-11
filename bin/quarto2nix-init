@@ -380,9 +380,22 @@ def main():
         "website": "_site",
         "manuscript": "_manuscript",
     }.get(project["type"])
-    entries = ["result*", ".direnv/", ".pre-commit-config.yaml", f"/{prefix}.quarto/"]
+    entries = [
+        "result*",
+        ".direnv/",
+        ".pre-commit-config.yaml",
+        f"/{prefix}.quarto/",
+    ]
     if output_dir:
         entries.append(f"/{prefix}{output_dir}/")
+    if any(f.startswith(f"{prefix}_freeze/") for f in tracked(top, ("",))):
+        say(
+            f"warning: git tracks {prefix}_freeze/, which quarto2nix-preview rewrites; "
+            "mkProject renders from the frozen results of Nix, and a committed _freeze "
+            "enters the sources of the render: git rm -r --cached it, then ignore it"
+        )
+    else:
+        entries.append(f"/{prefix}_freeze/")
     update_gitignore(top, entries)
 
     config = json.loads(run([args.quarto, "inspect"], capture_output=True).stdout).get(
