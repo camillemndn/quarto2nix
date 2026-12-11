@@ -172,7 +172,8 @@ It returns:
 |---|---|
 | `execute.<document>.<format>` | The frozen results of one document for one format. |
 | `render.<format>` | The project rendered for one format. |
-| `render.all` | Every format of the project in one render. The output is what `quarto render` leaves: a book website links to its PDF, and its sitemap lists it. |
+| `render.all` | Every format of the project. The output is what `quarto render` leaves: a book website links to its PDF, and its sitemap lists it. |
+| `render.documents.<document>.<format>` | In a project of type `default`, one document rendered for one format. |
 | `freeze` | The frozen results of every document for every format, laid out as the project's `_freeze` directory. |
 | `profiles.<profile>.render.<format>`, `profiles.<profile>.render.all` | The same, rendered with `--profile <profile>` from the same frozen results. |
 | `lock` | The parsed `quarto2nix.lock`. |
@@ -188,13 +189,22 @@ Notes:
   renders each document in the formats of its front matter. A project of type
   `default` without an output directory renders into one of its own; the
   output keeps the layout of the sources.
+- **A project of type `default` renders each document on its own**, for
+  each of its formats: the project's `_quarto.yml` is cut down to the
+  document (`project.render`), since Quarto renders a file named on the
+  command line without its frozen results. `render.<format>` and
+  `render.all` gather these renders, so a document changes only its own,
+  and the renders run in parallel. The other types (book, website, ...)
+  render in one piece: their pages share the navigation, the search index
+  and the sitemap.
 - **Several formats in one render.** Once Quarto 1.10.18 has typeset a
   document, it removes the document's supporting files (`<document>_files`)
   unless `keep-tex` is set; rendering a PDF together with HTML or EPUB then
   leaves the figures of the others out of the output, or the PDF without its
-  own. `render.all` therefore passes `-M keep-tex:true` when a PDF format
-  renders with other formats, and the figures of the PDF (`figure-pdf/`) are
-  published next to those of the HTML. Rendering the formats one after the
+  own. `render.all` of a project of another type than `default` therefore
+  passes `-M keep-tex:true` when a PDF format renders with other formats,
+  and the figures of the PDF (`figure-pdf/`) are published next to those of
+  the HTML. Rendering the formats one after the
   other instead does not work for a book: each render empties the output
   directory.
 - **With `pdfa`**, every PDF output is checked by veraPDF after rendering, and

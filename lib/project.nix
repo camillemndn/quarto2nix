@@ -51,6 +51,7 @@ let
   lock = builtins.fromJSON (builtins.readFile (inProject "quarto2nix.lock"));
   inherit (lock) project;
   isBook = project.type == "book";
+  isDefault = project.type == "default";
 
   # The formats a document renders to: those of the project, or, in a
   # project of documents with formats of their own (decks), its own.
@@ -260,12 +261,14 @@ let
   );
 
   # The project rendered by `quarto render` with the arguments `args`, from
-  # the frozen results of each document for the formats `formatsOf` gives.
+  # the frozen results of each document for the formats `formatsOf` gives;
+  # with `document`, the project cut down to that document.
   mkRender =
     {
       label,
       formatsOf,
       args,
+      document ? null,
     }:
     pkgs.stdenvNoCC.mkDerivation (
       runtime
@@ -279,6 +282,7 @@ let
           quarto
           pkgs.which
         ]
+        ++ lib.optional (document != null) pkgs.yq-go
         ++ lib.optionals (pdfa != null) [
           pkgs.qpdf
           pkgs.verapdf
@@ -291,6 +295,11 @@ let
           runHook preBuild
           export HOME=$TMPDIR TEXMFVAR=$TMPDIR/texmf-var
           cd ${root}
+          ${lib.optionalString (document != null) ''
+            # Quarto renders a file named on the command line without its
+            # frozen results: the project renders, with only this document.
+            yq -i ${lib.escapeShellArg ".project.render = [${builtins.toJSON document}]"} _quarto.yml
+          ''}
           # The frozen results of the formats share the freezer directory of
           # their document: execute-results/<format>.json, figure-<format>/.
           ${lib.concatMapStrings (
@@ -344,6 +353,52 @@ let
   # The renders of the project with `profileArgs` (--profile <profile>, or
   # none for the default profile).
   mkRenders =
+    suffix: profileArgs:
+    if isDefault then mkDocumentRenders suffix profileArgs else mkProjectRenders suffix profileArgs;
+
+  # The documents of a project of type default share nothing once rendered:
+  # each renders on its own for each of its formats, and the renders of the
+  # project gather them. A document then changes only its own renders, and
+  # PDFs need no keep-tex.
+  mkDocumentRenders =
+    suffix: profileArgs:
+    let
+      documents = lib.mapAttrs (
+        doc: _:
+        lib.genAttrs (documentFormats doc) (
+          format:
+          mkRender {
+            label = "${slug doc}-${format}${suffix}";
+            formatsOf = d: lib.optional (d == doc) format;
+            args = [
+              "--to"
+              format
+            ]
+            ++ profileArgs;
+            document = doc;
+          }
+        )
+      ) lock.documents;
+      gather =
+        label: renders:
+        pkgs.runCommand "${name}-${label}" { } (
+          ''
+            mkdir -p $out
+          ''
+          + lib.concatMapStrings (render: ''
+            cp -r --no-preserve=mode ${render}/. $out/
+          '') renders
+        );
+    in
+    lib.genAttrs renderFormats (
+      format: gather (format + suffix) (lib.catAttrs format (lib.attrValues documents))
+    )
+    // {
+      all = gather ("all" + suffix) (lib.concatMap lib.attrValues (lib.attrValues documents));
+      inherit documents;
+    };
+
+  mkProjectRenders =
     suffix: profileArgs:
     lib.genAttrs renderFormats (
       format:
