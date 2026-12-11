@@ -21,6 +21,7 @@ Usage: quarto2nix-lock [--quarto QUARTO] [--check]
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -31,54 +32,95 @@ STRING = re.compile(r"\"([^\"\n]+)\"|'([^'\n]+)'")
 IMPORT = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_]\w*)", re.MULTILINE)
 
 
-def tracked_files(root):
-    out = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True
-    ).stdout
-    return {f for f in out.decode().split("\0") if f}
+class Repository:
+    """The files git tracks in the repository of the project.
+
+    Paths are relative to the project and may leave it (`../data`): a
+    document can read any tracked file of the repository.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.top = pathlib.Path(
+            subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        ).resolve()
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--stage"],
+            cwd=self.top,
+            check=True,
+            capture_output=True,
+        ).stdout.decode()
+        self.files = set()
+        self.links = set()
+        for entry in filter(None, out.split("\0")):
+            meta, path = entry.split("\t", 1)
+            (self.links if meta.startswith("120000") else self.files).add(path)
+        self.dirs = set()
+        for f in self.files | self.links:
+            parent = pathlib.PurePosixPath(f).parent
+            while str(parent) != ".":
+                self.dirs.add(str(parent))
+                parent = parent.parent
+
+    def locate(self, path):
+        """The tracked file or directory at `path`, and the tracked symbolic
+        links on the way to it, relative to the project; none if `path` is
+        not tracked.
+
+        A symbolic link is followed as the code follows it, and kept, so
+        that the path written in the code leads to the file in the sandbox.
+        """
+        path = os.path.normpath(path)
+        found = []
+        for _ in range(40):
+            rel = os.path.relpath(path, self.top)
+            if rel == ".." or rel.startswith("../"):
+                return []
+            parts = rel.split("/")
+            for i in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:i])
+                if prefix in self.links:
+                    found.append(prefix)
+                    target = os.readlink(self.top / prefix)
+                    path = os.path.normpath(
+                        os.path.join(self.top, os.path.dirname(prefix), target, *parts[i:])
+                    )
+                    break
+            else:
+                if rel not in self.files and rel not in self.dirs:
+                    return []
+                found.append(rel)
+                return [os.path.relpath(self.top / f, self.root) for f in found]
+        return []
 
 
-def tracked_dirs(files):
-    dirs = set()
-    for f in files:
-        parent = pathlib.PurePosixPath(f).parent
-        while str(parent) != ".":
-            dirs.add(str(parent))
-            parent = parent.parent
-    return dirs
-
-
-def relative(root, path):
-    try:
-        return pathlib.Path(path).resolve().relative_to(root).as_posix()
-    except ValueError:
-        return None
-
-
-def read_by(code, base, root, files, dirs):
-    """Tracked files and directories named in `code`, relative to root."""
+def read_by(code, base, repo):
+    """Tracked files and directories named in `code`, relative to the project."""
     found = set()
     for m in STRING.finditer(code):
-        candidate = relative(root, base / (m.group(1) or m.group(2)))
-        if candidate in files or candidate in dirs:
-            found.add(candidate)
+        found.update(repo.locate(base / (m.group(1) or m.group(2))))
     for m in IMPORT.finditer(code):
         name = m.group(1)
-        for candidate in (relative(root, base / name), relative(root, base / f"{name}.py")):
-            if candidate in dirs or candidate in files:
-                found.add(candidate)
+        for candidate in (base / name, base / f"{name}.py"):
+            found.update(repo.locate(candidate))
     return found
 
 
-def document_inputs(cells, base, root, files, dirs):
+def document_inputs(cells, base, repo):
     found = set()
     for cell in cells:
-        found |= read_by(cell["source"], base, root, files, dirs)
+        found |= read_by(cell["source"], base, repo)
     # Follow the R and Python files read, which may read others.
     queue = [f for f in found if f.endswith((".R", ".r", ".py"))]
     while queue:
         f = queue.pop()
-        more = read_by((root / f).read_text(), base, root, files, dirs) - found
+        more = read_by((repo.root / f).read_text(), base, repo) - found
         found |= more
         queue += [g for g in more if g.endswith((".R", ".r", ".py"))]
     return sorted(found)
@@ -93,8 +135,7 @@ def lock(quarto, root):
     config = inspect["config"]
     project = config.get("project", {})
     execute_dir = project.get("execute-dir", "file")
-    files = tracked_files(root)
-    dirs = tracked_dirs(files)
+    repo = Repository(root)
 
     documents = {}
     for doc, info in sorted(inspect["fileInformation"].items()):
@@ -102,8 +143,11 @@ def lock(quarto, root):
         base = root if execute_dir == "project" else (root / doc).parent
         includes = sorted(
             {
-                relative(root, pathlib.Path(i["source"]).parent / i["target"])
+                f
                 for i in info.get("includeMap", [])
+                for f in repo.locate(
+                    pathlib.Path(i["source"]).parent / i["target"]
+                )
             }
         )
         # The formats of its own front matter: a project of decks lists none.
@@ -111,7 +155,7 @@ def lock(quarto, root):
         documents[doc] = {
             "languages": sorted({c["language"] for c in cells}),
             "includes": includes,
-            "inputs": document_inputs(cells, base, root, files, dirs),
+            "inputs": document_inputs(cells, base, repo),
             "formats": sorted(formats) if isinstance(formats, dict) else [formats],
         }
 

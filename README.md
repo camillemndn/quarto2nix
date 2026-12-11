@@ -121,6 +121,14 @@ pieces that are not themselves tracked paths is not found: the document's
 execution then fails in its sandbox, and naming the file or its directory in
 a literal fixes it.
 
+These files may lie anywhere in the repository, outside the project too: a
+project in `slides/` reading `"../data/sample.csv"` has `../data/sample.csv`
+among its inputs. A tracked symbolic link on the way to a file is followed
+and kept: a deck reading `"data/sample.csv"` through a link `data` to
+`../../data` has both the link and the file among its inputs, so that the
+path of its code leads to the file in its sandbox. The `src` of `mkProject`
+is then the repository, which holds them all.
+
 `quarto2nix-lock --check` exits with status 1 when the lockfile is not up to
 date.
 
