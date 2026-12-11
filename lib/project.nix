@@ -244,6 +244,21 @@ let
 
   execute = lib.genAttrs executable (doc: lib.genAttrs (documentFormats doc) (mkExecute doc));
 
+  # The frozen results of every document for every format, laid out as the
+  # project's _freeze directory: quarto preview starts from them.
+  freeze = pkgs.runCommand "${name}-freeze" { } (
+    lib.concatMapStrings (
+      doc:
+      lib.concatMapStrings (format: ''
+        mkdir -p $out/${freezerPath doc}
+        cp -r --no-preserve=mode ${execute.${doc}.${format}}/. $out/${freezerPath doc}/
+      '') (documentFormats doc)
+    ) executable
+    + ''
+      mkdir -p $out
+    ''
+  );
+
   # The project rendered by `quarto render` with the arguments `args`, from
   # the frozen results of each document for the formats `formatsOf` gives.
   mkRender =
@@ -352,7 +367,12 @@ let
     };
 in
 {
-  inherit execute lock;
+  inherit
+    execute
+    freeze
+    lock
+    root
+    ;
   render = mkRenders "" [ ];
   profiles = lib.genAttrs profiles (profile: {
     render = mkRenders "-${profile}" [

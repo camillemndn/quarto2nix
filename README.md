@@ -68,7 +68,7 @@ nix-shell -p '(import (fetchTarball "https://github.com/camillemndn/quarto2nix/a
 
   rec {
     devShells.default = quarto2nix.mkShell {
-      inherit env;
+      inherit env project;
       hooks = pre-commit-hook;
       packages = [ pkgs.texliveFull ];
     };
@@ -171,6 +171,7 @@ It returns:
 | `execute.<document>.<format>` | The frozen results of one document for one format. |
 | `render.<format>` | The project rendered for one format. |
 | `render.all` | Every format of the project in one render. The output is what `quarto render` leaves: a book website links to its PDF, and its sitemap lists it. |
+| `freeze` | The frozen results of every document for every format, laid out as the project's `_freeze` directory. |
 | `profiles.<profile>.render.<format>`, `profiles.<profile>.render.all` | The same, rendered with `--profile <profile>` from the same frozen results. |
 | `lock` | The parsed `quarto2nix.lock`. |
 
@@ -261,13 +262,22 @@ The pre-commit hooks of a project, from the source of [git-hooks.nix]:
 
 [git-hooks.nix]: https://github.com/cachix/git-hooks.nix
 
-### `mkShell { env, quarto ? quarto, R ? env.R, hooks ? null, formatting ? { }, packages ? [ ], variables ? { } }`
+### `mkShell { env, quarto ? quarto, R ? env.R, hooks ? null, formatting ? { }, project ? null, packages ? [ ], variables ? { } }`
 
 The development shell of a project:
 - Quarto, the R and Python of `env`, panache with air and ruff, and lon;
 - `env.variables` and `variables`;
 - `PANACHE_BIN`, for editors;
-- the shell hook of `hooks`, which installs the pre-commit hooks.
+- the shell hook of `hooks`, which installs the pre-commit hooks;
+- with `project`, from `mkProject`, the command `quarto2nix-preview`.
+
+`quarto2nix-preview` runs `quarto preview` with its arguments, from the
+project's directory, after copying `project.freeze` into `_freeze`, and
+passes `-M freeze:auto`. The preview then starts from the frozen results Nix
+has, built or fetched when the command runs, and executes no document. A
+document saved during the preview executes again with the R and Python of
+the shell, as Quarto always does in an incremental render; its new frozen
+results stay in the local `_freeze`, outside Nix.
 
 `R` replaces the R of the render, for instance with editor packages on top of
 it:

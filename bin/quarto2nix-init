@@ -217,7 +217,7 @@ def default_nix(name, root, lon_dir, pdf, profiles, has_lockfile):
     hooks_args = ["inherit (inputs) git-hooks;", "src = ./.;"]
     if root != ".":
         hooks_args.append(f'projects = [ "{root}" ];')
-    shell_args = ["inherit env;", "hooks = pre-commit-hook;"]
+    shell_args = ["inherit env project;", "hooks = pre-commit-hook;"]
     if pdf:
         shell_args.append("packages = [ pkgs.texliveFull ];")
 
