@@ -262,13 +262,15 @@ let
 
   # The project rendered by `quarto render` with the arguments `args`, from
   # the frozen results of each document for the formats `formatsOf` gives;
-  # with `document`, the project cut down to that document.
+  # with `document`, the project cut down to that document; with `outputs`,
+  # only those files of the output (shell patterns).
   mkRender =
     {
       label,
       formatsOf,
       args,
       document ? null,
+      outputs ? null,
     }:
     pkgs.stdenvNoCC.mkDerivation (
       runtime
@@ -331,9 +333,16 @@ let
           runHook postBuild
         '';
         # The build phase leaves the shell in the project's directory.
-        installPhase = ''
-          cp -r ${outputDir} $out
-        '';
+        installPhase =
+          if outputs == null then
+            ''
+              cp -r ${outputDir} $out
+            ''
+          else
+            ''
+              mkdir -p $out
+              (cd ${outputDir} && cp ${lib.concatStringsSep " " outputs} $out/)
+            '';
       }
     );
   # Once a document is typeset, quarto removes its supporting files
@@ -410,6 +419,9 @@ let
           format
         ]
         ++ profileArgs;
+        # A book in one file is that file: the figures the render leaves next
+        # to it (keep-tex keeps some) are in the PDF.
+        outputs = if isBook && isPdf format then [ "*.pdf" ] else null;
       }
     )
     // {
