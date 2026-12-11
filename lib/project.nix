@@ -321,8 +321,9 @@ let
           ''}
           runHook postBuild
         '';
+        # The build phase leaves the shell in the project's directory.
         installPhase = ''
-          cp -r ${root}/${outputDir} $out
+          cp -r ${outputDir} $out
         '';
       }
     );
